@@ -1,0 +1,17 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Auto-generated datasets & test outputs
+dataset/
+test_results/
+
+# Auto-downloaded third-party kernel
+FreeRTOS-Kernel/
+freertos_kernel.zip
+
+# Compiled binaries & build artifacts
+build_freertos/
+*.exe
+*.elf
+*.o
