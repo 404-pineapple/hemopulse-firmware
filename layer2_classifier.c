@@ -8,6 +8,7 @@
 
 #define DEFAULT_K_CAL_Q16   884736      /* 13.5 counts/fL [Assumed] */
 #define BASELINE_THRESH_Q16 TO_Q16(380) /* Classical fixed baseline [Assumed] */
+#define WARM_H_WIN          8u          /* 8-pulse robust warmup buffer [Assumed] */
 #define MED_WIN             9u          /* 9-pulse running median [Assumed] */
 #define RATE_WIN            16u         /* 16-pulse sliding rate [Assumed] */
 #define BIN_US_Q16          52429LL     /* 0.8 us/bin in Q16.16 [Assumed] */
@@ -33,13 +34,15 @@ typedef struct {
     int32_t  e_local_q16;
     int32_t  fwhm_local_q16;
 
+    int32_t  h_warm_buf[WARM_H_WIN];
+    uint8_t  ref_clean_cnt;
     int32_t  h_rbc_ref_q16;
-    int32_t  h_max_clean_q16;
     int32_t  opt_rbc_ref_q16;
     int32_t  opt_plt_ref_q16;
-    uint32_t ref_clean_cnt;
     uint32_t ref_rbc_cnt;
     uint32_t ref_plt_cnt;
+    uint32_t ref_opt_rbc_cnt;
+    uint32_t ref_opt_plt_cnt;
 
     uint32_t ts_ring[RATE_WIN];
     uint8_t  ts_idx;
@@ -117,6 +120,20 @@ static int32_t median_small(const int32_t *arr, uint8_t n) {
     return tmp[n >> 1];
 }
 
+/* Upper-quartile order statistic ignores both bottom PLTs & top doublet outliers [Assumed] */
+static int32_t warm_rbc_ref(const int32_t *arr, uint8_t n) {
+    int32_t tmp[WARM_H_WIN];
+    for (uint8_t i = 0; i < n; i++) tmp[i] = arr[i];
+    for (uint8_t i = 1; i < n; i++) {
+        int32_t key = tmp[i];
+        int j = (int)i - 1;
+        while (j >= 0 && tmp[j] > key) { tmp[j + 1] = tmp[j]; j--; }
+        tmp[j + 1] = key;
+    }
+    uint8_t idx = (uint8_t)(n - 1u - (n >> 2));
+    return tmp[idx];
+}
+
 static int32_t coinc_lut_factor_q16(int32_t dead_frac_q16) {
     if (dead_frac_q16 <= 0) return Q16_ONE;
     if (dead_frac_q16 >= 32768) return k_coinc_lut_q16[16];
@@ -141,14 +158,12 @@ const char *layer2_class_name(PulseClass c) {
 void layer2_init(int32_t k_cal_q16) {
     memset(&g_l2, 0, sizeof(g_l2));
     g_l2.k_cal_q16          = (k_cal_q16 > 0) ? k_cal_q16 : DEFAULT_K_CAL_Q16;
-    g_l2.inv_k_cal_q24      = (int32_t)(((int64_t)1LL << 40) / (int64_t)g_l2.k_cal_q16);
+    g_l2.inv_k_cal_q24      = q16_sat64(((int64_t)1LL << 40) / (int64_t)g_l2.k_cal_q16);
     g_l2.e_local_q16        = TO_Q16(7);
     g_l2.fwhm_local_q16     = TO_Q16(6);
     g_l2.e_start_ref_q16    = TO_Q16(7);
     g_l2.fwhm_start_ref_q16 = TO_Q16(6);
     g_l2.h_rbc_ref_q16      = TO_Q16(1100);
-    g_l2.opt_rbc_ref_q16    = 83886;
-    g_l2.opt_plt_ref_q16    = 40632;
 }
 
 static void extract_features(const IsolatedPulse *p, PulseFeatures *f) {
@@ -228,13 +243,16 @@ static void extract_features(const IsolatedPulse *p, PulseFeatures *f) {
 }
 
 static void update_stream_monitors(const IsolatedPulse *p, const PulseFeatures *f) {
-    if (!g_l2.base1_init) {
-        g_l2.base1_min_q16 = p->ch1_base_q16;
-        g_l2.base1_max_q16 = p->ch1_base_q16;
-        g_l2.base1_init = true;
-    } else {
-        if (p->ch1_base_q16 < g_l2.base1_min_q16) g_l2.base1_min_q16 = p->ch1_base_q16;
-        if (p->ch1_base_q16 > g_l2.base1_max_q16) g_l2.base1_max_q16 = p->ch1_base_q16;
+    bool ch1_ok = ((p->flags & PFLAG_CH1_FAULT) == 0u);
+    if (ch1_ok) {
+        if (!g_l2.base1_init) {
+            g_l2.base1_min_q16 = p->ch1_base_q16;
+            g_l2.base1_max_q16 = p->ch1_base_q16;
+            g_l2.base1_init = true;
+        } else {
+            if (p->ch1_base_q16 < g_l2.base1_min_q16) g_l2.base1_min_q16 = p->ch1_base_q16;
+            if (p->ch1_base_q16 > g_l2.base1_max_q16) g_l2.base1_max_q16 = p->ch1_base_q16;
+        }
     }
 
     uint32_t rate_recent_hz = 0;
@@ -250,7 +268,7 @@ static void update_stream_monitors(const IsolatedPulse *p, const PulseFeatures *
         }
     }
 
-    bool is_single_rbc_cand = (!f->has_twin_peaks) && !(p->flags & PFLAG_CH1_SAT) &&
+    bool is_single_rbc_cand = ch1_ok && (!f->has_twin_peaks) && !(p->flags & PFLAG_CH1_SAT) &&
         (g_l2.med_cnt < 5u || (ratio_ge(f->h1_q16, g_l2.h_rbc_ref_q16, 22938) &&
                                ratio_le(f->h1_q16, g_l2.h_rbc_ref_q16, 108134)));
     if (is_single_rbc_cand) {
@@ -267,7 +285,7 @@ static void update_stream_monitors(const IsolatedPulse *p, const PulseFeatures *
         }
     }
 
-    if (g_l2.start_ref_locked && !g_l2.clog_detected) {
+    if (ch1_ok && g_l2.start_ref_locked && !g_l2.clog_detected) {
         if (ratio_ge(g_l2.e_local_q16, g_l2.e_start_ref_q16, 86508) &&
             ratio_ge(g_l2.fwhm_local_q16, g_l2.fwhm_start_ref_q16, 86508)) {
             g_l2.clog_streak++;
@@ -282,7 +300,7 @@ static void update_stream_monitors(const IsolatedPulse *p, const PulseFeatures *
         }
     }
 
-    if ((p->flags & PFLAG_CH1_SAT) && g_l2.start_ref_locked &&
+    if (ch1_ok && (p->flags & PFLAG_CH1_SAT) && g_l2.start_ref_locked &&
         ratio_gt(f->eff_w_us_q16, g_l2.e_start_ref_q16, 117965)) {
         g_l2.bubble_detected = true;
     }
@@ -293,21 +311,24 @@ void layer2_process_pulse(const IsolatedPulse *p, PulseFeatures *out_f, ClassDec
     ClassDecision d;
     extract_features(p, &f);
 
-    if (!f.has_twin_peaks && !(p->flags & PFLAG_CH1_SAT) && g_l2.ref_clean_cnt < 8u) {
-        if (g_l2.ref_clean_cnt == 0u || f.h1_q16 > g_l2.h_max_clean_q16) {
-            g_l2.h_max_clean_q16 = f.h1_q16;
-            g_l2.h_rbc_ref_q16   = f.h1_q16;
-        }
-        g_l2.ref_clean_cnt++;
+    if (!(p->flags & (PFLAG_CH1_FAULT | PFLAG_CH1_SAT)) && !f.has_twin_peaks &&
+        g_l2.ref_clean_cnt < WARM_H_WIN &&
+        (g_l2.med_cnt < 3u || ratio_le(f.eff_w_us_q16, g_l2.e_local_q16, 88474))) {
+        g_l2.h_warm_buf[g_l2.ref_clean_cnt++] = f.h1_q16;
+        g_l2.h_rbc_ref_q16 = warm_rbc_ref(g_l2.h_warm_buf, g_l2.ref_clean_cnt);
     }
 
     update_stream_monitors(p, &f);
 
-    d.baseline_cls = (f.h1_q16 < BASELINE_THRESH_Q16) ? CLS_PLT : CLS_RBC;
+    d.baseline_cls = (p->flags & PFLAG_CH1_FAULT)
+                     ? CLS_UNKNOWN
+                     : ((f.h1_q16 < BASELINE_THRESH_Q16) ? CLS_PLT : CLS_RBC);
     bool ch2_ok = ((p->flags & (PFLAG_CH2_FAULT | PFLAG_CH2_SAT)) == 0u);
 
     /* Division-free Q16.16 decision tree [PDF, Sec 3, 4, 6] */
-    if ((p->flags & PFLAG_CH1_SAT) && ratio_gt(f.eff_w_us_q16, g_l2.e_local_q16, 98304)) {
+    if (p->flags & PFLAG_CH1_FAULT) {
+        d.cls = CLS_UNKNOWN; d.confidence = 0u; d.driver = "CH1_FAULT";
+    } else if ((p->flags & PFLAG_CH1_SAT) && ratio_gt(f.eff_w_us_q16, g_l2.e_local_q16, 98304)) {
         d.cls = CLS_COINCIDENT; d.confidence = 95u; d.driver = "CH1_SAT+WIDE";
     } else if (f.has_twin_peaks) {
         if ((f.twin_p_lo * 100) >= (f.twin_p_hi * 72) &&
@@ -328,34 +349,56 @@ void layer2_process_pulse(const IsolatedPulse *p, PulseFeatures *out_f, ClassDec
     } else if (ratio_lt(f.h1_q16, g_l2.h_rbc_ref_q16, 14418)) {
         d.cls = CLS_PLT; d.confidence = 92u; d.driver = "H1_REL_PLT";
     } else {
-        int32_t span = g_l2.opt_rbc_ref_q16 - g_l2.opt_plt_ref_q16;
-        if (!ch2_ok || span < 13107) {
+        /* Gain- and polarity-agnostic optical cluster separation [PDF, Sec 4, 7] */
+        int32_t diff = g_l2.opt_rbc_ref_q16 - g_l2.opt_plt_ref_q16;
+        int32_t abs_span = (diff >= 0) ? diff : -diff;
+        int32_t max_ref = (g_l2.opt_rbc_ref_q16 > g_l2.opt_plt_ref_q16)
+                          ? g_l2.opt_rbc_ref_q16 : g_l2.opt_plt_ref_q16;
+        int32_t min_span = max_ref >> 3; /* >= 12.5% relative separation [Assumed] */
+        if (!ch2_ok || g_l2.ref_opt_rbc_cnt == 0u || g_l2.ref_opt_plt_cnt == 0u ||
+            max_ref <= 0 || abs_span < min_span) {
             d.cls = CLS_UNKNOWN; d.confidence = 35u; d.driver = "OVERLAP_NO_CH2";
         } else {
-            int32_t d_opt = f.opt_ratio_q16 - g_l2.opt_plt_ref_q16;
-            if (ratio_ge(d_opt, span, 42598))      { d.cls = CLS_RBC;     d.confidence = 84u; d.driver = "OVERLAP_CH2_HIGH"; }
-            else if (ratio_le(d_opt, span, 22938)) { d.cls = CLS_PLT;     d.confidence = 84u; d.driver = "OVERLAP_CH2_LOW"; }
-            else                                   { d.cls = CLS_UNKNOWN; d.confidence = 40u; d.driver = "OVERLAP_AMBIGUOUS"; }
+            int32_t d_opt = (diff >= 0)
+                            ? (f.opt_ratio_q16 - g_l2.opt_plt_ref_q16)
+                            : (g_l2.opt_plt_ref_q16 - f.opt_ratio_q16);
+            if (ratio_ge(d_opt, abs_span, 42598))      { d.cls = CLS_RBC;     d.confidence = 84u; d.driver = "OVERLAP_CH2_HIGH"; }
+            else if (ratio_le(d_opt, abs_span, 22938)) { d.cls = CLS_PLT;     d.confidence = 84u; d.driver = "OVERLAP_CH2_LOW"; }
+            else                                       { d.cls = CLS_UNKNOWN; d.confidence = 40u; d.driver = "OVERLAP_AMBIGUOUS"; }
         }
     }
 
     if (d.cls == CLS_RBC && d.confidence >= 90u) {
-        g_l2.h_rbc_ref_q16 += (f.h1_q16 - g_l2.h_rbc_ref_q16) >> 4;
-        if (ch2_ok && f.opt_ratio_q16 > 19661 && f.opt_ratio_q16 < 196608) {
-            int sh = (g_l2.ref_rbc_cnt < 10u) ? 2 : 5;
-            g_l2.opt_rbc_ref_q16 += (f.opt_ratio_q16 - g_l2.opt_rbc_ref_q16) >> sh;
+        if (g_l2.ref_clean_cnt >= WARM_H_WIN) {
+            g_l2.h_rbc_ref_q16 += (f.h1_q16 - g_l2.h_rbc_ref_q16) >> 4;
+        }
+        if (ch2_ok && f.opt_ratio_q16 > 0) {
+            if (g_l2.ref_opt_rbc_cnt == 0u) {
+                g_l2.opt_rbc_ref_q16 = f.opt_ratio_q16;
+            } else {
+                int sh = (g_l2.ref_opt_rbc_cnt < 10u) ? 2 : 5;
+                g_l2.opt_rbc_ref_q16 += (f.opt_ratio_q16 - g_l2.opt_rbc_ref_q16) >> sh;
+            }
+            g_l2.ref_opt_rbc_cnt++;
         }
         g_l2.ref_rbc_cnt++;
     } else if (d.cls == CLS_PLT && d.confidence >= 90u) {
-        if (ch2_ok && f.opt_ratio_q16 > 13107 && f.opt_ratio_q16 < 131072) {
-            int sh = (g_l2.ref_plt_cnt < 6u) ? 2 : 4;
-            g_l2.opt_plt_ref_q16 += (f.opt_ratio_q16 - g_l2.opt_plt_ref_q16) >> sh;
+        if (ch2_ok && f.opt_ratio_q16 > 0) {
+            if (g_l2.ref_opt_plt_cnt == 0u) {
+                g_l2.opt_plt_ref_q16 = f.opt_ratio_q16;
+            } else {
+                int sh = (g_l2.ref_opt_plt_cnt < 6u) ? 2 : 4;
+                g_l2.opt_plt_ref_q16 += (f.opt_ratio_q16 - g_l2.opt_plt_ref_q16) >> sh;
+            }
+            g_l2.ref_opt_plt_cnt++;
         }
         g_l2.ref_plt_cnt++;
     }
 
     g_l2.total_events++;
-    g_l2.sum_eff_w_us_q16 += f.eff_w_us_q16;
+    if (!(p->flags & PFLAG_CH1_FAULT)) {
+        g_l2.sum_eff_w_us_q16 += f.eff_w_us_q16;
+    }
     int32_t v_q8 = (f.vol_fl_q16 > 0) ? (f.vol_fl_q16 >> 8) : 0;
 
     if (d.cls == CLS_RBC) {

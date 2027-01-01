@@ -17,7 +17,6 @@ static constexpr uint32_t PULSE_QUEUE_MASK    = PULSE_QUEUE_CAP - 1u;
 static constexpr uint32_t MAX_STORED_BINS     = 48u;      /* 4:1 bins [Assumed] */
 static constexpr int32_t  Q16_SHIFT           = 16;
 static constexpr int64_t  BIN_US_Q16          = 52429LL;  /* 0.8 us/bin [Assumed] */
-static constexpr int64_t  SAMP_US_Q16         = 13107LL;  /* 0.2 us/sample */
 
 static constexpr uint16_t RAIL_LOW_THRESH     = 2u;       /* [Assumed] */
 static constexpr uint16_t RAIL_HIGH_THRESH    = 4093u;    /* [Assumed] */
@@ -27,6 +26,7 @@ static constexpr uint32_t WARMUP_SAMPLES      = 128u;     /* [Assumed] */
 static constexpr int32_t  HYST_HIGH_MULT      = 7;        /* [Assumed] */
 static constexpr int32_t  HYST_LOW_MULT       = 3;        /* [Assumed] */
 static constexpr uint16_t MIN_RAW_PULSE_SAMP  = 6u;       /* [Assumed] */
+static constexpr uint16_t MAX_RAW_PULSE_SAMP  = 1024u;    /* 204.8 us stuck-pulse guard [Assumed] */
 static constexpr uint32_t FAULT_STREAK_LIMIT  = 200u;     /* [Assumed] */
 
 static constexpr uint16_t PFLAG_CH1_SAT       = (1u << 0);
@@ -45,6 +45,7 @@ static constexpr uint16_t AFLAG_CH1_FAULT         = (1u << 6);
 static constexpr uint16_t AFLAG_CH2_FAULT         = (1u << 7);
 static constexpr uint16_t AFLAG_BASELINE_DRIFT    = (1u << 8);
 
+static constexpr uint8_t  WARM_H_WIN          = 8u;       /* [Assumed] */
 static constexpr uint32_t MED_WIN             = 9u;       /* [Assumed] */
 static constexpr uint32_t RATE_WIN            = 16u;      /* [Assumed] */
 static constexpr int32_t  DEFAULT_K_CAL_Q16   = 884736;   /* [Assumed] */
@@ -90,14 +91,12 @@ public:
         std::memset(&l2_, 0, sizeof(l2_));
         std::memset(&q_, 0, sizeof(q_));
         l2_.k_cal_q16          = (k_cal_q16 > 0) ? k_cal_q16 : DEFAULT_K_CAL_Q16;
-        l2_.inv_k_cal_q24      = (int32_t)(((int64_t)1LL << 40) / (int64_t)l2_.k_cal_q16);
+        l2_.inv_k_cal_q24      = q16_sat64(((int64_t)1LL << 40) / (int64_t)l2_.k_cal_q16);
         l2_.e_local_q16        = (7 << Q16_SHIFT);
         l2_.fwhm_local_q16     = (6 << Q16_SHIFT);
         l2_.e_start_ref_q16    = (7 << Q16_SHIFT);
         l2_.fwhm_start_ref_q16 = (6 << Q16_SHIFT);
         l2_.h_rbc_ref_q16      = (1100 << Q16_SHIFT);
-        l2_.opt_rbc_ref_q16    = 83886;
-        l2_.opt_plt_ref_q16    = 40632;
         total_cycles_ = 0; max_cycles_ = 0; over_budget_ = 0;
     }
 
@@ -150,13 +149,20 @@ public:
                     } else { p.flags |= PFLAG_WIDE_TRUNC; }
                     l1_.acc1 = 0; l1_.acc2 = 0; l1_.phase = 0;
                 }
-                if (trig_d < t_lo) {
+                bool timeout = (p.raw_width_samples >= MAX_RAW_PULSE_SAMP);
+                if (timeout) { p.flags |= PFLAG_WIDE_TRUNC; }
+
+                if (trig_d < t_lo || timeout) {
                     if (l1_.phase > 0u && p.stored_bins < MAX_STORED_BINS) {
                         p.ch1_delta[p.stored_bins] = (int16_t)(l1_.acc1 / (int32_t)l1_.phase);
                         p.ch2_delta[p.stored_bins] = (int16_t)(l1_.acc2 / (int32_t)l1_.phase);
                         p.stored_bins++;
                     }
                     if (p.raw_width_samples >= MIN_RAW_PULSE_SAMP) push_q(p);
+                    if (timeout) {
+                        if (!l1_.ch1.fault_active) l1_.ch1.base_q16 = filt1;
+                        if (!l1_.ch2.fault_active) l1_.ch2.base_q16 = filt2;
+                    }
                     l1_.in_pulse = false;
                 }
             }
@@ -234,17 +240,21 @@ public:
             }
         }
 
-        if (!twin && !(p.flags & PFLAG_CH1_SAT) && l2_.ref_clean_cnt < 8u) {
-            if (l2_.ref_clean_cnt == 0u || h1_q16 > l2_.h_max_clean_q16) {
-                l2_.h_max_clean_q16 = h1_q16; l2_.h_rbc_ref_q16 = h1_q16;
-            }
-            l2_.ref_clean_cnt++;
+        if (!(p.flags & (PFLAG_CH1_FAULT | PFLAG_CH1_SAT)) && !twin &&
+            l2_.ref_clean_cnt < WARM_H_WIN &&
+            (l2_.med_cnt < 3u || ratio_le(eff_w_q16, l2_.e_local_q16, 88474))) {
+            l2_.h_warm_buf[l2_.ref_clean_cnt++] = h1_q16;
+            l2_.h_rbc_ref_q16 = warm_rbc_ref(l2_.h_warm_buf, l2_.ref_clean_cnt);
+            cyc += 24u;
         }
 
-        if (!l2_.base1_init) { l2_.base1_min = p.ch1_base_q16; l2_.base1_max = p.ch1_base_q16; l2_.base1_init = true; }
-        else {
-            if (p.ch1_base_q16 < l2_.base1_min) l2_.base1_min = p.ch1_base_q16;
-            if (p.ch1_base_q16 > l2_.base1_max) l2_.base1_max = p.ch1_base_q16;
+        bool ch1_ok = ((p.flags & PFLAG_CH1_FAULT) == 0u);
+        if (ch1_ok) {
+            if (!l2_.base1_init) { l2_.base1_min = p.ch1_base_q16; l2_.base1_max = p.ch1_base_q16; l2_.base1_init = true; }
+            else {
+                if (p.ch1_base_q16 < l2_.base1_min) l2_.base1_min = p.ch1_base_q16;
+                if (p.ch1_base_q16 > l2_.base1_max) l2_.base1_max = p.ch1_base_q16;
+            }
         }
         uint32_t rate_hz = 0, oldest = l2_.ts_ring[l2_.ts_idx];
         l2_.ts_ring[l2_.ts_idx] = p.start_sample;
@@ -255,7 +265,7 @@ public:
             if (!l2_.rate_locked && rate_hz > 0u) { l2_.rate_start_hz = rate_hz; l2_.rate_locked = true; }
         }
 
-        bool single_cand = (!twin) && !(p.flags & PFLAG_CH1_SAT) &&
+        bool single_cand = ch1_ok && (!twin) && !(p.flags & PFLAG_CH1_SAT) &&
             (l2_.med_cnt < 5u || (ratio_ge(h1_q16, l2_.h_rbc_ref_q16, 22938) &&
                                   ratio_le(h1_q16, l2_.h_rbc_ref_q16, 108134)));
         if (single_cand) {
@@ -272,7 +282,7 @@ public:
                 l2_.start_locked = true;
             }
         }
-        if (l2_.start_locked && !l2_.clog_detected) {
+        if (ch1_ok && l2_.start_locked && !l2_.clog_detected) {
             if (ratio_ge(l2_.e_local_q16, l2_.e_start_ref_q16, 86508) &&
                 ratio_ge(l2_.fwhm_local_q16, l2_.fwhm_start_ref_q16, 86508)) {
                 l2_.clog_streak++;
@@ -282,7 +292,7 @@ public:
                 }
             } else { l2_.clog_streak = 0u; }
         }
-        if ((p.flags & PFLAG_CH1_SAT) && l2_.start_locked &&
+        if (ch1_ok && (p.flags & PFLAG_CH1_SAT) && l2_.start_locked &&
             ratio_gt(eff_w_q16, l2_.e_start_ref_q16, 117965)) {
             l2_.bubble_detected = true;
         }
@@ -291,7 +301,9 @@ public:
         PulseClass cls = PulseClass::UNKNOWN;
         uint8_t conf = 40u;
 
-        if ((p.flags & PFLAG_CH1_SAT) && ratio_gt(eff_w_q16, l2_.e_local_q16, 98304)) {
+        if (p.flags & PFLAG_CH1_FAULT) {
+            cls = PulseClass::UNKNOWN; conf = 0u;
+        } else if ((p.flags & PFLAG_CH1_SAT) && ratio_gt(eff_w_q16, l2_.e_local_q16, 98304)) {
             cls = PulseClass::COINCIDENT; conf = 95u;
         } else if (twin) {
             if ((twin_p_lo * 100) >= (twin_p_hi * 72) && (twin_val * 100) <= (twin_p_lo * 85) &&
@@ -308,33 +320,53 @@ public:
         } else if (ratio_lt(h1_q16, l2_.h_rbc_ref_q16, 14418)) {
             cls = PulseClass::PLT; conf = 92u;
         } else {
-            int32_t span = l2_.opt_rbc_ref_q16 - l2_.opt_plt_ref_q16;
-            if (!ch2_ok || span < 13107) { cls = PulseClass::UNKNOWN; conf = 35u; }
-            else {
-                int32_t d_opt = opt_q16 - l2_.opt_plt_ref_q16;
-                if (ratio_ge(d_opt, span, 42598))      { cls = PulseClass::RBC; conf = 84u; }
-                else if (ratio_le(d_opt, span, 22938)) { cls = PulseClass::PLT; conf = 84u; }
-                else                                   { cls = PulseClass::UNKNOWN; conf = 40u; }
+            int32_t diff = l2_.opt_rbc_ref_q16 - l2_.opt_plt_ref_q16;
+            int32_t abs_span = (diff >= 0) ? diff : -diff;
+            int32_t max_ref = (l2_.opt_rbc_ref_q16 > l2_.opt_plt_ref_q16)
+                              ? l2_.opt_rbc_ref_q16 : l2_.opt_plt_ref_q16;
+            int32_t min_span = max_ref >> 3;
+            if (!ch2_ok || l2_.ref_opt_rbc_cnt == 0u || l2_.ref_opt_plt_cnt == 0u ||
+                max_ref <= 0 || abs_span < min_span) {
+                cls = PulseClass::UNKNOWN; conf = 35u;
+            } else {
+                int32_t d_opt = (diff >= 0)
+                                ? (opt_q16 - l2_.opt_plt_ref_q16)
+                                : (l2_.opt_plt_ref_q16 - opt_q16);
+                if (ratio_ge(d_opt, abs_span, 42598))      { cls = PulseClass::RBC;     conf = 84u; }
+                else if (ratio_le(d_opt, abs_span, 22938)) { cls = PulseClass::PLT;     conf = 84u; }
+                else                                       { cls = PulseClass::UNKNOWN; conf = 40u; }
             }
         }
 
         if (cls == PulseClass::RBC && conf >= 90u) {
-            l2_.h_rbc_ref_q16 += (h1_q16 - l2_.h_rbc_ref_q16) >> 4;
-            if (ch2_ok && opt_q16 > 19661 && opt_q16 < 196608) {
-                int sh = (l2_.ref_rbc_cnt < 10u) ? 2 : 5;
-                l2_.opt_rbc_ref_q16 += (opt_q16 - l2_.opt_rbc_ref_q16) >> sh;
+            if (l2_.ref_clean_cnt >= WARM_H_WIN) {
+                l2_.h_rbc_ref_q16 += (h1_q16 - l2_.h_rbc_ref_q16) >> 4;
+            }
+            if (ch2_ok && opt_q16 > 0) {
+                if (l2_.ref_opt_rbc_cnt == 0u) {
+                    l2_.opt_rbc_ref_q16 = opt_q16;
+                } else {
+                    int sh = (l2_.ref_opt_rbc_cnt < 10u) ? 2 : 5;
+                    l2_.opt_rbc_ref_q16 += (opt_q16 - l2_.opt_rbc_ref_q16) >> sh;
+                }
+                l2_.ref_opt_rbc_cnt++;
             }
             l2_.ref_rbc_cnt++;
         } else if (cls == PulseClass::PLT && conf >= 90u) {
-            if (ch2_ok && opt_q16 > 13107 && opt_q16 < 131072) {
-                int sh = (l2_.ref_plt_cnt < 6u) ? 2 : 4;
-                l2_.opt_plt_ref_q16 += (opt_q16 - l2_.opt_plt_ref_q16) >> sh;
+            if (ch2_ok && opt_q16 > 0) {
+                if (l2_.ref_opt_plt_cnt == 0u) {
+                    l2_.opt_plt_ref_q16 = opt_q16;
+                } else {
+                    int sh = (l2_.ref_opt_plt_cnt < 6u) ? 2 : 4;
+                    l2_.opt_plt_ref_q16 += (opt_q16 - l2_.opt_plt_ref_q16) >> sh;
+                }
+                l2_.ref_opt_plt_cnt++;
             }
             l2_.ref_plt_cnt++;
         }
 
         l2_.total_events++;
-        l2_.sum_eff_w_q16 += eff_w_q16;
+        if (ch1_ok) { l2_.sum_eff_w_q16 += eff_w_q16; }
         int32_t v_q8 = (vol_q16 > 0) ? (vol_q16 >> 8) : 0;
         if (cls == PulseClass::RBC) {
             l2_.cnt_rbc++;
@@ -386,7 +418,7 @@ public:
         if (l1_.ch1.fault_active) flags |= AFLAG_CH1_FAULT;
         if (l1_.ch2.fault_active) flags |= AFLAG_CH2_FAULT;
         int32_t span = l2_.base1_init ? (l2_.base1_max - l2_.base1_min) : 0;
-        if (l2_.h_rbc_ref_q16 > 0 && span > (l2_.h_rbc_ref_q16 >> 2) && span > (180 << Q16_SHIFT))
+        if (!l1_.ch1.fault_active && l2_.h_rbc_ref_q16 > 0 && span > (l2_.h_rbc_ref_q16 >> 2))
             flags |= AFLAG_BASELINE_DRIFT;
         if (l2_.clog_detected)   flags |= AFLAG_CLOG_WARNING;
         if (l2_.bubble_detected) flags |= AFLAG_BUBBLE;
@@ -427,9 +459,10 @@ private:
     struct L2State {
         int32_t k_cal_q16, inv_k_cal_q24, e_start_ref_q16, fwhm_start_ref_q16; bool start_locked;
         int32_t e_med_buf[MED_WIN], fwhm_med_buf[MED_WIN]; uint8_t med_idx, med_cnt;
-        int32_t e_local_q16, fwhm_local_q16, h_rbc_ref_q16, h_max_clean_q16;
-        int32_t opt_rbc_ref_q16, opt_plt_ref_q16;
-        uint32_t ref_clean_cnt, ref_rbc_cnt, ref_plt_cnt;
+        int32_t e_local_q16, fwhm_local_q16;
+        int32_t h_warm_buf[WARM_H_WIN]; uint8_t ref_clean_cnt;
+        int32_t h_rbc_ref_q16, opt_rbc_ref_q16, opt_plt_ref_q16;
+        uint32_t ref_rbc_cnt, ref_plt_cnt, ref_opt_rbc_cnt, ref_opt_plt_cnt;
         uint32_t ts_ring[RATE_WIN]; uint8_t ts_idx; uint32_t rate_start_hz; bool rate_locked;
         uint8_t clog_streak; bool clog_detected; uint32_t clog_first_sample; bool bubble_detected;
         int32_t base1_min, base1_max; bool base1_init;
@@ -467,6 +500,17 @@ private:
             tmp[j + 1] = key;
         }
         return tmp[n >> 1];
+    }
+    static int32_t warm_rbc_ref(const int32_t *arr, uint8_t n) {
+        int32_t tmp[WARM_H_WIN];
+        for (uint8_t i = 0; i < n; i++) tmp[i] = arr[i];
+        for (uint8_t i = 1; i < n; i++) {
+            int32_t key = tmp[i]; int j = (int)i - 1;
+            while (j >= 0 && tmp[j] > key) { tmp[j + 1] = tmp[j]; j--; }
+            tmp[j + 1] = key;
+        }
+        uint8_t idx = (uint8_t)(n - 1u - (n >> 2));
+        return tmp[idx];
     }
     static void init_ch(ChState &c, uint16_t s) {
         for (int i = 0; i < 8; i++) c.ring[i] = s;

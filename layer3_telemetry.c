@@ -42,8 +42,7 @@ uint16_t layer3_evaluate_flags(const RunSummary *s) {
     if (s->ch1_fault) flags |= AFLAG_CH1_FAULT;
     if (s->ch2_fault) flags |= AFLAG_CH2_FAULT;
 
-    if (s->h_rbc_ref_q16 > 0 && s->base1_span_q16 > (s->h_rbc_ref_q16 >> 2) &&
-        s->base1_span_q16 > TO_Q16(180)) {
+    if (!s->ch1_fault && s->h_rbc_ref_q16 > 0 && s->base1_span_q16 > (s->h_rbc_ref_q16 >> 2)) {
         flags |= AFLAG_BASELINE_DRIFT;
     }
     if (s->clog_detected)   flags |= AFLAG_CLOG_WARNING;

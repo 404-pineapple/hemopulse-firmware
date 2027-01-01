@@ -16,6 +16,7 @@
 #define T_HIGH_FLOOR_Q16    TO_Q16(4)
 #define T_LOW_FLOOR_Q16     TO_Q16(2)
 #define MIN_RAW_PULSE_SAMP  6u       /* [Assumed] */
+#define MAX_RAW_PULSE_SAMP  1024u    /* 204.8 us stuck-pulse guard [Assumed] */
 #define FAULT_STREAK_LIMIT  200u     /* [Assumed] */
 
 typedef struct {
@@ -53,6 +54,7 @@ static bool queue_push(PulseRingBuffer *q, const IsolatedPulse *p) {
         return false;
     }
     q->slots[q->head & PULSE_QUEUE_MASK] = *p;
+    __asm__ volatile ("" ::: "memory");
     q->head++;
     occ++;
     if (occ > q->max_occupancy) {
@@ -175,7 +177,12 @@ void layer1_process_dma_half(const AdcPair *buf, uint32_t count) {
                 g_det.pair_phase = 0;
             }
 
-            if (trig_delta_q16 < t_low_q16) {
+            bool timeout = (p->raw_width_samples >= MAX_RAW_PULSE_SAMP);
+            if (timeout) {
+                p->flags |= PFLAG_WIDE_TRUNC;
+            }
+
+            if (trig_delta_q16 < t_low_q16 || timeout) {
                 if (g_det.pair_phase > 0u && p->stored_bins < MAX_STORED_BINS) {
                     p->ch1_delta[p->stored_bins] = (int16_t)(g_det.pair_acc_ch1 / (int32_t)g_det.pair_phase);
                     p->ch2_delta[p->stored_bins] = (int16_t)(g_det.pair_acc_ch2 / (int32_t)g_det.pair_phase);
@@ -183,6 +190,11 @@ void layer1_process_dma_half(const AdcPair *buf, uint32_t count) {
                 }
                 if (p->raw_width_samples >= MIN_RAW_PULSE_SAMP) {
                     queue_push(&g_pulse_queue, p);
+                }
+                if (timeout) {
+                    /* Re-anchor baseline on step jump so idle tracking never stalls [Assumed] */
+                    if (!g_det.ch1.fault_active) g_det.ch1.base_q16 = filt1_q16;
+                    if (!g_det.ch2.fault_active) g_det.ch2.base_q16 = filt2_q16;
                 }
                 g_det.in_pulse = false;
             }
@@ -194,6 +206,7 @@ void layer1_process_dma_half(const AdcPair *buf, uint32_t count) {
 bool layer1_pop_pulse(IsolatedPulse *out) {
     if (g_pulse_queue.head == g_pulse_queue.tail) return false;
     *out = g_pulse_queue.slots[g_pulse_queue.tail & PULSE_QUEUE_MASK];
+    __asm__ volatile ("" ::: "memory");
     g_pulse_queue.tail++;
     return true;
 }

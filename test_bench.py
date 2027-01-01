@@ -7,19 +7,31 @@ import sys
 from pathlib import Path
 import numpy as np
 
-from pulse_generator import build_days1_5_dataset, FS_HZ
+from pulse_generator import build_days1_5_dataset, DATASET_VERSION
 
+IS_WIN = sys.platform.startswith("win")
 C_CORE = ["layer1_detector.c", "layer2_classifier.c", "layer3_telemetry.c"]
-AUDIT_FILES = [Path("hemopulse_shared.h")] + [Path(f) for f in C_CORE + ["main_host.c", "main_rtos_host.c"]]
-FW_EXE    = Path("hemopulse_fw.exe" if sys.platform.startswith("win") else "./hemopulse_fw")
-RTOS_EXE  = Path("hemopulse_rtos.exe" if sys.platform.startswith("win") else "./hemopulse_rtos")
-MODEL_EXE = Path("hemopulse_model.exe" if sys.platform.startswith("win") else "./hemopulse_model")
+AUDIT_FILES = [Path("hemopulse_shared.h")] + [
+    Path(f) for f in C_CORE + ["main_host.c", "main_rtos_host.c", "main_cm4_freertos.c"]
+]
+FW_BIN    = "hemopulse_fw.exe" if IS_WIN else "hemopulse_fw"
+RTOS_BIN  = "hemopulse_rtos.exe" if IS_WIN else "hemopulse_rtos"
+MODEL_BIN = "hemopulse_model.exe" if IS_WIN else "hemopulse_model"
+FW_EXE    = Path(FW_BIN).resolve()
+RTOS_EXE  = Path(RTOS_BIN).resolve()
+MODEL_EXE = Path(MODEL_BIN).resolve()
 DATA_DIR  = Path("dataset")
 OUT_DIR   = Path("test_results")
 
-CLUSTER_GAP_SAMPLES = int(14e-6 * FS_HZ)  # [Assumed]
-MATCH_TOL_SAMPLES   = int(20e-6 * FS_HZ)  # [Assumed]
 Q16_SCALE = 65536.0
+DEFAULT_K_CAL_Q16 = str(int(round(13.5 * Q16_SCALE)))  # Blind default calibration [Assumed]
+
+
+def ensure_dataset() -> dict:
+    mpath = DATA_DIR / "dataset_manifest.json"
+    if not mpath.exists() or json.loads(mpath.read_text()).get("dataset_version") != DATASET_VERSION:
+        build_days1_5_dataset(str(DATA_DIR))
+    return json.loads(mpath.read_text())
 
 
 def audit_no_float():
@@ -35,22 +47,24 @@ def audit_no_float():
 
 def compile_all():
     builds = [
-        (["gcc", "-O2", "-Wall", "-Wextra", "-o", "hemopulse_fw.exe"] + C_CORE + ["main_host.c"], "C Firmware"),
-        (["gcc", "-O2", "-Wall", "-Wextra", "-o", "hemopulse_rtos.exe"] + C_CORE + ["main_rtos_host.c"], "C 3-Task RTOS"),
-        (["g++", "-O2", "-Wall", "-Wextra", "-std=c++17", "-o", "hemopulse_model.exe", "hemopulse_model.cpp"], "C++ Model"),
+        (["gcc", "-O2", "-Wall", "-Wextra", "-o", FW_BIN] + C_CORE + ["main_host.c"], "C Firmware"),
+        (["g++", "-O2", "-Wall", "-Wextra", "-std=c++17", "-o", MODEL_BIN, "hemopulse_model.cpp"], "C++ Model"),
     ]
+    if IS_WIN:
+        builds.append((["gcc", "-O2", "-Wall", "-Wextra", "-o", RTOS_BIN] + C_CORE + ["main_rtos_host.c"], "C 3-Task RTOS"))
     for cmd, label in builds:
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             print(f"[FAIL] {label} build failed:\n{res.stderr}")
             sys.exit(1)
-    print("[PASS] Built C Firmware, C 3-Task RTOS, and C++ Behavioural Model cleanly.")
+    print("[PASS] Built C Firmware, C++ Behavioural Model" + (", and Windows 3-Task RTOS" if IS_WIN else "") + " cleanly.")
 
 
 def check_equivalence(fw_csv: Path, mod_csv: Path) -> tuple[int, int]:
     """Verifies 100% pulse-by-pulse classification match (C vs C++) [PDF, Sec 5, 7 #10]."""
-    fw_rows  = list(csv.DictReader(open(fw_csv, "r")))
-    mod_rows = list(csv.DictReader(open(mod_csv, "r")))
+    with open(fw_csv, "r") as f1, open(mod_csv, "r") as f2:
+        fw_rows  = list(csv.DictReader(f1))
+        mod_rows = list(csv.DictReader(f2))
     if len(fw_rows) != len(mod_rows):
         return 0, max(len(fw_rows), len(mod_rows))
     matches = sum(
@@ -63,13 +77,10 @@ def check_equivalence(fw_csv: Path, mod_csv: Path) -> tuple[int, int]:
 
 
 def main():
-    if not (DATA_DIR / "dataset_manifest.json").exists():
-        build_days1_5_dataset(str(DATA_DIR))
-
+    manifest = ensure_dataset()
     audit_no_float()
     compile_all()
     OUT_DIR.mkdir(exist_ok=True)
-    manifest = json.loads((DATA_DIR / "dataset_manifest.json").read_text())
 
     header = f"{'Stream':<24} {'Eq%':>6} {'Flags (C == C++)':<22} {'AvgCyc':>6} {'Avg_us':>6} {'Max_us':>6}"
     print("\n" + header)
@@ -83,18 +94,13 @@ def main():
 
     for item in manifest["streams"]:
         name = item["name"]
-        bin_p = DATA_DIR / f"{name}.bin"
-        ev_c  = OUT_DIR / f"{name}_ev.csv"
-        ev_m  = OUT_DIR / f"{name}_mod.csv"
+        bin_p  = DATA_DIR / f"{name}.bin"
+        ev_c   = OUT_DIR / f"{name}_ev.csv"
+        ev_m   = OUT_DIR / f"{name}_mod.csv"
         uart_p = OUT_DIR / f"{name}_uart.txt"
 
-        k_cal = 13.5
-        if item.get("params_override") and "k_cal_counts_per_fl" in item["params_override"]:
-            k_cal = float(item["params_override"]["k_cal_counts_per_fl"])
-        k_q16 = str(int(round(k_cal * Q16_SCALE)))
-
-        rc = subprocess.run([str(FW_EXE), str(bin_p), str(ev_c), str(uart_p), k_q16], capture_output=True, text=True, check=True)
-        rm = subprocess.run([str(MODEL_EXE), str(bin_p), str(ev_m), k_q16], capture_output=True, text=True, check=True)
+        rc = subprocess.run([str(FW_EXE), str(bin_p), str(ev_c), str(uart_p), DEFAULT_K_CAL_Q16], capture_output=True, text=True, check=True)
+        rm = subprocess.run([str(MODEL_EXE), str(bin_p), str(ev_m), DEFAULT_K_CAL_Q16], capture_output=True, text=True, check=True)
 
         kvc = dict(t.split("=") for t in rc.stdout.strip().split()[1:])
         kvm = dict(t.split("=") for t in rm.stdout.strip().split()[1:])
@@ -123,18 +129,17 @@ def main():
     print(f"Cortex-M4 @ 80 MHz   -> Avg: {np.mean(all_avg_cyc):.0f} cycles ({np.mean(all_avg_cyc)/80:.2f} us) | Peak: {max(all_max_cyc)} cycles ({max(all_max_cyc)/80:.2f} us) [Limit <= 15 us, PDF Sec 6]")
     print(f"Static SRAM / Drops  -> {ram_bytes} bytes ({ram_bytes/1024:.2f} KB < 32 KB) | Drops: {total_drops} [PDF, Sec 6]")
 
-    # 3-Task Priority RTOS Stall Proof during 20,000+ events/s burst [PDF, Sec 3, 6]
-    print("\n--- 3-Task Priority RTOS Stall Test (burst_20k_100ms, 15-half ~768 us Layer-2 stall) ---")
-    r_rtos = subprocess.run(
-        [str(RTOS_EXE), str(DATA_DIR / "burst_20k_100ms.bin"), str(OUT_DIR / "rtos_burst_uart.txt"), "400", "15"],
-        capture_output=True, text=True, check=True,
-    )
-    print(" ", r_rtos.stdout.strip())
+    if IS_WIN:
+        print("\n--- 3-Task Priority RTOS Stall Test (burst_20k_100ms, 15-half ~768 us Layer-2 stall) ---")
+        r_rtos = subprocess.run(
+            [str(RTOS_EXE), str(DATA_DIR / "burst_20k_100ms.bin"), str(OUT_DIR / "rtos_burst_uart.txt"), "400", "15"],
+            capture_output=True, text=True, check=True,
+        )
+        print(" ", r_rtos.stdout.strip())
 
-    # Check ARM GCC + QEMU availability for Step 3B [PDF, Sec 5]
-    print("\n--- ARM Cortex-M4 QEMU Toolchain Check (for Step 3B) ---")
-    print("  arm-none-eabi-gcc :", shutil.which("arm-none-eabi-gcc") or "NOT INSTALLED")
-    print("  qemu-system-arm   :", shutil.which("qemu-system-arm") or "NOT INSTALLED")
+    print("\n--- ARM Cortex-M4 QEMU Toolchain Check ---")
+    print("  arm-none-eabi-gcc :", shutil.which("arm-none-eabi-gcc") or "NOT ON PATH (auto-searched by run_qemu_freertos.py)")
+    print("  qemu-system-arm   :", shutil.which("qemu-system-arm") or "NOT ON PATH (auto-searched by run_qemu_freertos.py)")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,5 @@
 import csv
 import json
-import os
 from pathlib import Path
 import numpy as np
 
@@ -9,6 +8,7 @@ import numpy as np
 # ==============================================================================
 FS_HZ = 5_000_000          # 5 MSPS per channel [PDF, Sec 1, 3, 5]
 ADC_MAX = 4095             # 12-bit max value [PDF, Sec 5]
+DATASET_VERSION = 2        # Triggers automatic dataset refresh [Assumed]
 
 DEFAULT_PARAMS = {
     "k_cal_counts_per_fl": 13.5,   # Ch1 impedance gain (counts/fL) [Assumed]
@@ -62,7 +62,7 @@ def generate_stream(
         base_rate = 2_500.0          # Low concentration [Assumed]
 
     # 1. Baseline + slow drift [PDF, Sec 4, 5] [Assumed]
-    drift_amp = cfg["drift_amp"] * (2.5 if "severe_drift" in conditions else 1.0)
+    drift_amp = cfg["drift_amp"] * (4.2 if "severe_drift" in conditions else 1.0)
     drift = drift_amp * np.sin(2.0 * np.pi * cfg["drift_freq_hz"] * t_s)
     ch1 = np.full(n_samples, cfg["baseline_nominal"], dtype=np.float64) + drift
     ch2 = np.full(n_samples, cfg["baseline_nominal"], dtype=np.float64) + 0.8 * drift
@@ -139,7 +139,7 @@ def generate_stream(
         is_off_axis = (cell_class == "RBC") and (rng.random() < cfg["off_axis_prob"])
 
         amp_ch1 = vol_fl * cfg["k_cal_counts_per_fl"]
-        amp_ch2 = amp_ch1 * max(0.20, opt_ratio)
+        amp_ch2 = amp_ch1 * max(0.05, opt_ratio)
 
         half_win = int(6.0 * sigma_us * 1e-6 * FS_HZ)
         center_idx = int(t0_s * FS_HZ)
@@ -219,7 +219,7 @@ def save_stream(ch1: np.ndarray, ch2: np.ndarray, gt: list, out_prefix: Path):
 
 
 def build_days1_5_dataset(out_dir: str = "dataset"):
-    """Generates >= 6 conditions x 3 noise levels + burst, compound & domain-shift [PDF, Sec 9]."""
+    """Generates >= 6 conditions x 3 noise levels + burst, compound, fault, drift & domain-shift [PDF, Sec 9]."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -237,7 +237,13 @@ def build_days1_5_dataset(out_dir: str = "dataset"):
     # 3 noise levels [PDF, Sec 9] [Assumed values]
     noise_levels = {"lowN": 4.5, "medN": 9.0, "highN": 18.0}
 
-    manifest = {"fs_hz": FS_HZ, "adc_max": ADC_MAX, "default_params": DEFAULT_PARAMS, "streams": []}
+    manifest = {
+        "dataset_version": DATASET_VERSION,
+        "fs_hz": FS_HZ,
+        "adc_max": ADC_MAX,
+        "default_params": DEFAULT_PARAMS,
+        "streams": [],
+    }
     seed_counter = 100
 
     for cname, clist in condition_matrix.items():
@@ -260,20 +266,25 @@ def build_days1_5_dataset(out_dir: str = "dataset"):
                 "seed": seed_counter,
             })
 
-    # Extra required stress & special cases [PDF, Sec 4, 6, 7]
+    # Extra required stress, fault, drift & unknown-domain cases [PDF, Sec 4, 6, 7]
     special_runs = [
         ("compound_high_clog", ["high_count", "clogged_progressive"], 0.025, 9.0, None, 501),
         ("burst_20k_100ms", ["burst_20k"], 0.125, 9.0, None, 502),
+        ("ch1_fault_test", ["ch1_flatline_fault"], 0.025, 9.0, None, 503),
+        ("severe_drift_test", ["severe_drift"], 0.120, 9.0, None, 504),
         (
             "domain_shift_unknown",
             ["normal"],
             0.025,
-            13.0,
+            9.0,
             {
-                "k_cal_counts_per_fl": 21.0,        # Unknown higher gain [Assumed]
+                "k_cal_counts_per_fl": 9.0,         # Unknown lower Ch1 gain [Assumed]
                 "baseline_nominal": 650.0,          # Unknown higher baseline [Assumed]
                 "drift_amp": 110.0,                 # Stronger unknown drift [Assumed]
                 "sigma_time_us": 2.1,               # Narrower unknown pulse [Assumed]
+                "opt_ratio_rbc": 3.40,              # Unknown higher Ch2 optical gain [Assumed]
+                "opt_ratio_plt": 1.65,              # Unknown higher Ch2 optical gain [Assumed]
+                "opt_ratio_ambig": 2.52,            # Midpoint borderline ratio [Assumed]
             },
             999,
         ),

@@ -68,11 +68,11 @@ def main():
     fr_inc = fr_root / "include"
     fr_port = fr_root / "portable" / "GCC" / "ARM_CM3"  # Integer-only Cortex-M4 port (no FPU)
 
+    exe_ext = ".exe" if sys.platform.startswith("win") else ""
     arm_bin = Path(arm_gcc).parent
-    arm_size = str(arm_bin / "arm-none-eabi-size.exe")
-    arm_nm = str(arm_bin / "arm-none-eabi-nm.exe")
-    arm_objdump = str(arm_bin / "arm-none-eabi-objdump.exe")
-
+    arm_size = str(arm_bin / f"arm-none-eabi-size{exe_ext}")
+    arm_nm = str(arm_bin / f"arm-none-eabi-nm{exe_ext}")
+    arm_objdump = str(arm_bin / f"arm-none-eabi-objdump{exe_ext}")
     common_flags = [
         "-mcpu=cortex-m4", "-mthumb", "-mfloat-abi=soft",
         "-O2", "-DHEMO_BARE_METAL",
