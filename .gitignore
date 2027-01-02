@@ -1,17 +1,23 @@
-# Python cache
-__pycache__/
-*.pyc
-
-# Auto-generated datasets & test outputs
-dataset/
-test_results/
-
-# Auto-downloaded third-party kernel
-FreeRTOS-Kernel/
-freertos_kernel.zip
-
 # Compiled binaries & build artifacts
-build_freertos/
 *.exe
 *.elf
 *.o
+*.out
+*.map
+hemopulse_fw
+hemopulse_rtos
+hemopulse_model
+build_freertos/
+
+# Auto-generated datasets, logs & downloaded RTOS kernel
+dataset/
+test_results/
+FreeRTOS-Kernel/
+freertos_kernel.zip
+final_report_metrics.txt
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
